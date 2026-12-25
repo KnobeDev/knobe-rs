@@ -6,6 +6,8 @@ The steward's [governance notes](https://github.com/KnobeOne/knobe-protocol/blob
 
 It is published on crates.io as [`knobe`](https://crates.io/crates/knobe), with API documentation on [docs.rs](https://docs.rs/knobe).
 
+The code after 0.2.0 is not released yet. It follows `lens.py` as it stands in [KnobeOne/knobe-protocol PR #52](https://github.com/KnobeOne/knobe-protocol/pull/52) at commit `249b1a9`, which adds rulings E13, E14 and E15 and is not merged yet (see [Unreleased](#unreleased)). The rest of this README describes that code. It reproduces the 33 published vectors and the 8 that pull request adds. Until the pull request merges, the `parity` check fails on this code, in the tests that compare its output with upstream `main`'s `lens.py`.
+
 | Upstream | What this crate matches |
 |---|---|
 | `lens.py`, the reference verifier, as it stands in [PR #52](https://github.com/KnobeOne/knobe-protocol/pull/52) | The complete `--json` report and the human report, byte for byte, with the same exit code, on every published file, 202 crafted hostile files and 7 hostile file names. The one exception is documented: the display fixes proposed upstream ([Display](#display)). |
@@ -81,7 +83,7 @@ It runs entirely locally: no network access, no account, no server.
 
 | Test | What it checks |
 |---|---|
-| `tests/vectors.rs` | Every published vector (33 at upstream `4f66885`) against the expected status, body_verified and conformance in its README table, and fails on a vector with no row. The columns are found by their headers, which needs a checkout at `8d664d3` or later. |
+| `tests/vectors.rs` | Every published vector (33 at upstream `4f66885`; 41 in PR #52 at `249b1a9`) against the expected status, body_verified and conformance in its README table, and fails on a vector with no row. The columns are found by their headers, which needs a checkout at `8d664d3` or later. |
 | `tests/lens_parity.rs` | Runs `lens.py` side by side with the built `knobe` command over every published `.knobe.md`, 202 crafted hostile files and 7 hostile file names. The complete `--json` output and the human report must be byte-identical, with the same exit code. The hostile files are hashed by an independent Python oracle (`tests/support/pyhash.py`), never by the code under test. 58 further files cover rulings E13, E14 and E15 ([below](#rulings-e13-e14-and-e15)), compared the same way. |
 | `tests/seal_parity.rs` | Feeds the same requests to upstream `createKnobe` (Node) and to `create_knobe`, and requires byte-identical files. `lens.py` must then verify every sealed file. Requests `createKnobe` refuses for an unassigned code point must be refused here for the same code point. Every Unicode code point is then put to upstream `seal` and to `knobe::seal`, one at a time, and the two must refuse the same ones, allowing only for a difference in Unicode version ([Sealer refusals](#sealer-refusals)). |
 | `tests/hostile_scale.rs` | Resource bounds: payloads with 200,000 keys verify in linear time, 100,000 levels of nesting are rejected cleanly, and the deepest payload `lens.py` accepts verifies on a thread with Rust's default 2 MB stack. Files padded with millions of CRs, spaces, tabs, blank `spec_version` lines or BEGIN lines with no END verify in linear time too. |
@@ -134,6 +136,11 @@ Every KNOBE verifier escapes text taken from a file before showing it, so that a
 - **The human report** shows `stored_hash` and every conformance issue through `safe()`.
 
 No published file's output changes under these rules. Until upstream merges them, `lens.py` differs from knobe-rs on such input: it crashes on an unpaired surrogate in a duplicate key, or on a missing file whose name is not UTF-8, and prints the rest raw.
+
+## Unreleased
+
+- **Rulings E13, E14 and E15.** knobe-rs does what `lens.py` does in [KnobeOne/knobe-protocol PR #52](https://github.com/KnobeOne/knobe-protocol/pull/52) (`249b1a9`), which is not merged yet. The table under [Rulings E13, E14 and E15](#rulings-e13-e14-and-e15) says what changes. 0.2.0 gives a different result on three of the eight vectors that pull request adds: `body-after-preamble`, `crlf-whole-file` and `leading-bom-body-hash`.
+- **Tests.** 58 new files for the three rulings, compared with `lens.py` byte for byte. All 41 vectors at `249b1a9` pass, and the `lens.py` comparison matches on all 310 published and hostile files. Against upstream `main` before that pull request merges, four comparison tests report the difference.
 
 ## Changes in 0.2.0
 
