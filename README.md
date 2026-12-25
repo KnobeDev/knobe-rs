@@ -8,7 +8,7 @@ It is published on crates.io as [`knobe`](https://crates.io/crates/knobe), with 
 
 | Upstream | What this crate matches |
 |---|---|
-| `lens.py`, the reference verifier | The complete `--json` report and the human report, byte for byte, with the same exit code, on every published file, 202 crafted hostile files and 7 hostile file names. The exceptions are documented: two points where it follows the explicit spec text ([below](#where-it-follows-the-spec-text-over-lenspy)), and the display fixes proposed upstream ([Display](#display)). |
+| `lens.py`, the reference verifier, as it stands in [PR #52](https://github.com/KnobeOne/knobe-protocol/pull/52) | The complete `--json` report and the human report, byte for byte, with the same exit code, on every published file, 202 crafted hostile files and 7 hostile file names. The one exception is documented: the display fixes proposed upstream ([Display](#display)). |
 | `knobe-core.js` `createKnobe()`, the sealer | Byte for byte, and it refuses unassigned code points as `createKnobe` does. It also refuses some inputs `createKnobe` accepts ([Sealer refusals](#sealer-refusals)). |
 
 > A match proves integrity, not truth. A `valid` proves conformance, not truth. Inspect before trusting.
@@ -82,22 +82,25 @@ It runs entirely locally: no network access, no account, no server.
 | Test | What it checks |
 |---|---|
 | `tests/vectors.rs` | Every published vector (33 at upstream `4f66885`) against the expected status, body_verified and conformance in its README table, and fails on a vector with no row. The columns are found by their headers, which needs a checkout at `8d664d3` or later. |
-| `tests/lens_parity.rs` | Runs `lens.py` side by side with the built `knobe` command over every published `.knobe.md`, 202 crafted hostile files and 7 hostile file names. The complete `--json` output and the human report must be byte-identical, with the same exit code. The hostile files are hashed by an independent Python oracle (`tests/support/pyhash.py`), never by the code under test. 8 of them pin the spec-text cases below with explicit expected results. |
+| `tests/lens_parity.rs` | Runs `lens.py` side by side with the built `knobe` command over every published `.knobe.md`, 202 crafted hostile files and 7 hostile file names. The complete `--json` output and the human report must be byte-identical, with the same exit code. The hostile files are hashed by an independent Python oracle (`tests/support/pyhash.py`), never by the code under test. 58 further files cover rulings E13, E14 and E15 ([below](#rulings-e13-e14-and-e15)), compared the same way. |
 | `tests/seal_parity.rs` | Feeds the same requests to upstream `createKnobe` (Node) and to `create_knobe`, and requires byte-identical files. `lens.py` must then verify every sealed file. Requests `createKnobe` refuses for an unassigned code point must be refused here for the same code point. Every Unicode code point is then put to upstream `seal` and to `knobe::seal`, one at a time, and the two must refuse the same ones, allowing only for a difference in Unicode version ([Sealer refusals](#sealer-refusals)). |
-| `tests/hostile_scale.rs` | Resource bounds: payloads with 200,000 keys verify in linear time, 100,000 levels of nesting are rejected cleanly, and the deepest payload `lens.py` accepts verifies on a thread with Rust's default 2 MB stack. |
+| `tests/hostile_scale.rs` | Resource bounds: payloads with 200,000 keys verify in linear time, 100,000 levels of nesting are rejected cleanly, and the deepest payload `lens.py` accepts verifies on a thread with Rust's default 2 MB stack. Files padded with millions of CRs, spaces, tabs, blank `spec_version` lines or BEGIN lines with no END verify in linear time too. |
 
 CI runs against upstream `main` with Python 3.13 on every push and weekly, so any upstream change that affects parity shows up immediately. Sixteen hostile cases depend on CPython 3.13's `json.loads` nesting limits (3.12 stops one level earlier); with another Python they are skipped, with a note.
 
 Until upstream merges the display fixes ([Display](#display)), 20 cases are expected to differ from `lens.py`, and the tests require that they still do. The tests detect a `lens.py` that has the fixes; against it, every case must match. To run them that way, point `KNOBE_PROTOCOL_DIR` at a checkout with the patch series applied.
 
-## Where it follows the spec text over lens.py
+## Rulings E13, E14 and E15
 
-The steward's governance says that where reference behavior conflicts with explicit normative text, the text wins. knobe-rs does so on two points. None changes the verdict of any published vector or example. Each is quoted and argued in [docs/INTERPRETATIONS.md](docs/INTERPRETATIONS.md):
+The steward's governance says that where reference behavior conflicts with explicit normative text, the text wins. knobe-rs 0.2.0 and earlier followed the text over `lens.py` on two points, I-1 and I-4. The steward has ruled on both, as E13 and E14, and on CRLF line endings, as E15. `lens.py` implements the three rulings in [KnobeOne/knobe-protocol PR #52](https://github.com/KnobeOne/knobe-protocol/pull/52), which is not merged yet. knobe-rs now does what that `lens.py` does, so no point remains where it departs from `lens.py` on spec grounds. The history of each point is in [docs/INTERPRETATIONS.md](docs/INTERPRETATIONS.md).
 
-| | Spec text | knobe-rs |
+| | Ruling | What changes in knobe-rs |
 |---|---|---|
-| I-1 | §3.1: "spec_version MUST appear in the frontmatter" | A frontmatter block without it is `invalid` |
-| I-4 | §6: the body follows "the second line containing exactly ---" | `---` lines are counted from the start of the file |
+| E13 (was I-1) | The frontmatter must declare `spec_version`, or the file is `invalid`. The declaration is the first `spec_version` line before the closing `---` whose value is not empty. | Only spaces and tabs count as whitespace in that line. The key may be written in single or double quotes. A value that is empty or blank once its quotes are stripped, such as `spec_version: "  "`, is not a declaration, and the next `spec_version` line is tried. |
+| E14 (was I-4) | The opening `---` is line 1 and the closing one is the next line that is exactly `---`. One leading byte-order mark is skipped and trailing CRs on either line are ignored. | `---` lines are no longer counted from anywhere in the file. A file with a `body_hash` and anything else on line 1 is `unreadable`. A file with a leading byte-order mark and an unchanged body now verifies with `body_verified: yes`. |
+| E15 | A BEGIN marker line ends in LF. If no line of the file is a BEGIN marker ending in a bare LF, a BEGIN marker line ending in CRLF is read instead. | A file saved with CRLF line endings throughout verifies, where it was `unreadable`. A file with CR alone as its line ending is still `unreadable`. In a file with an LF-form marker line, a block written with CRLF is ordinary text. |
+
+These rules run against PR #52's `lens.py` and vectors. Against upstream `main` before that merge, the parity tests report the difference. The ERRATA text on that branch is still a draft: its E13 entry says a quoted key does not count, and it has no E15 entry yet. The steward's rulings on [#22](https://github.com/KnobeOne/knobe-protocol/issues/22) and [#32](https://github.com/KnobeOne/knobe-protocol/issues/32), and `lens.py` on the branch, are what knobe-rs follows.
 
 Two earlier points are now settled by ERRATA E12, and knobe-rs and `lens.py` agree on both: I-2, a hash followed by a newline is `invalid`; and I-3, a payload block has ASCII space, tab, CR and LF stripped, as both reference engines do. knobe-rs 0.1.0 stripped only CR and LF. E12 says those four characters "may be stripped". The steward's [grounds for the ruling](https://github.com/KnobeOne/knobe-protocol/pull/12#pullrequestreview-5775198306) call divergent verdicts between conforming verifiers a defect, so knobe-rs now strips the same set.
 
@@ -178,7 +181,7 @@ knobe-rs is maintained by Joshua Hori (KnobeDev). It does not count toward the t
 
 It was written with AI assistance (Claude) at the maintainer's direction. As the steward's [governance notes](https://github.com/KnobeOne/knobe-protocol/blob/main/GOVERNANCE.md) ask, the reliance on the reference engines is disclosed:
 - **It was first built as a port of `lens.py` and `knobe-core.js`.**
-- **It was then checked clause by clause against the specification text** (§3–§10). That check produced the spec-text rules above and the interpretation record.
+- **It was then checked clause by clause against the specification text** (§3–§10). That check produced the interpretation record, and the two points since ruled as E13 and E14.
 
 The maintainer's own review of each interpretation is tracked by the checkboxes in [docs/INTERPRETATIONS.md](docs/INTERPRETATIONS.md).
 

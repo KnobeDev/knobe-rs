@@ -544,21 +544,6 @@ fn flip_trailing_bits(b: &str) -> String {
     chars.into_iter().collect()
 }
 
-/// Cases where knobe-rs follows explicit spec text and lens.py does not (see
-/// docs/INTERPRETATIONS.md): (case, rule, state, body_verified, conformance).
-/// Each must differ from lens.py; if lens.py starts agreeing (an upstream fix
-/// landed), the test fails so the entry can be removed.
-const SPEC_OVER_REFERENCE: &[(&str, &str, &str, Option<&str>, &str)] = &[
-    ("fm-crlf-with-body", "I-1", "verified", Some("yes"), "invalid"),
-    ("fm-double-cr", "I-1", "verified", Some("omitted"), "invalid"),
-    ("fm-double-cr-with-body", "I-1, I-4", "verified", Some("yes"), "invalid"),
-    ("fm-bom", "I-1", "verified", Some("omitted"), "invalid"),
-    ("fm-spec-whitespace-only", "I-1", "verified", Some("omitted"), "invalid"),
-    ("fm-spec-empty", "I-1", "verified", Some("omitted"), "invalid"),
-    ("fm-spec-after-close-ignored", "I-1", "verified", Some("omitted"), "invalid"),
-    ("fm-spec-not-prefix", "I-1", "verified", Some("omitted"), "invalid"),
-];
-
 /// Cases where knobe-rs prints what lens.py prints once it has the display
 /// fixes proposed upstream (KnobeOne/knobe-protocol, patch series
 /// 3-display-escaping). Without them, lens.py crashes on unpaired surrogates
@@ -609,7 +594,7 @@ fn write_hostile_files(dir: &str) -> Vec<(&'static str, PathBuf)> {
 }
 
 #[test]
-fn hostile_battery_matches_lens_py_except_documented_spec_cases() {
+fn hostile_battery_matches_lens_py() {
     let mut diffs = Vec::new();
     let files = write_hostile_files("hostile");
     for (name, path) in files.iter().filter(|(name, _)| !pending(name, true)) {
@@ -618,18 +603,8 @@ fn hostile_battery_matches_lens_py_except_documented_spec_cases() {
             continue;
         };
         let rs = common::rust(path);
-        match SPEC_OVER_REFERENCE.iter().find(|c| c.0 == *name) {
-            Some((_, rule, state, body, conformance)) => {
-                let want = (Value::Str((*state).into()), body.map_or(Value::Null, |b| Value::Str(b.into())));
-                let want_conf = Value::Str((*conformance).into());
-                if (rs.state.clone(), rs.body_verified.clone()) != want || rs.conformance != want_conf {
-                    diffs.push(format!("{name} ({rule}): rust {rs:?} is not the spec result"));
-                } else if py == rs {
-                    diffs.push(format!("{name} ({rule}): lens.py now agrees; remove it from SPEC_OVER_REFERENCE"));
-                }
-            }
-            None if py != rs => diffs.push(format!("{name}\n  lens: {py:?}\n  rust: {rs:?}")),
-            None => {}
+        if py != rs {
+            diffs.push(format!("{name}\n  lens: {py:?}\n  rust: {rs:?}"));
         }
     }
     assert!(diffs.is_empty(), "{} of {} hostile cases disagree:\n{}", diffs.len(), files.len(), diffs.join("\n"));
@@ -645,50 +620,34 @@ fn published_files() -> Vec<(String, PathBuf)> {
     common::corpus().into_iter().map(|f| (f.strip_prefix(&root).unwrap().display().to_string(), f)).collect()
 }
 
-/// The `--json` document without the conformance fields, which is all a
-/// spec-over-reference case may differ in.
-fn without_conformance(stdout: &[u8]) -> Value {
-    let text = String::from_utf8_lossy(stdout);
-    let doc = knobe::json::parse(&text).unwrap_or_else(|e| panic!("--json is not JSON ({e}): {text}"));
-    let Value::Object(members) = doc else { panic!("--json is not an object: {text}") };
-    Value::Object(members.into_iter().filter(|(k, _)| !k.starts_with("conformance")).collect())
+/// What differs between `lens.py ARGS FILE` and `knobe verify ARGS FILE`
+/// (output or exit code), if anything.
+fn cli_difference(name: &str, args: &[&str], path: &std::path::Path) -> Option<String> {
+    let (py, py_code) = common::lens_cli(args, path);
+    let (rs, rs_code) = common::knobe_cli(args, path);
+    (py != rs || py_code != rs_code).then(|| {
+        format!(
+            "{name} {args:?}: exit {py_code} vs {rs_code}\n--- lens.py\n{}--- knobe\n{}",
+            String::from_utf8_lossy(&py),
+            String::from_utf8_lossy(&rs)
+        )
+    })
 }
 
-/// The gate fields above are what upstream's harness compares. This goes
-/// further: the complete `knobe verify --json` output (every conformance
-/// issue and the unreadable reason included) and the exit code must be
-/// byte-identical to `lens.py --json`'s, so a change to upstream wording or
-/// check order fails here too. The spec-over-reference cases must differ:
-/// I-1 cases only in conformance and its issues (and so in the exit code).
-/// So must the pending ones while lens.py lacks the display patch.
-#[test]
-fn full_json_output_is_byte_identical_to_lens_py() {
+/// Every hostile and published file, compared with `args`. The pending cases
+/// must differ while lens.py lacks the display patch; every other must match.
+fn assert_cli_output_matches(dir: &str, args: &[&str]) {
+    let json = args.contains(&"--json");
     let mut files: Vec<(String, PathBuf)> =
-        write_hostile_files("hostile-json").into_iter().map(|(n, p)| (n.to_string(), p)).collect();
+        write_hostile_files(dir).into_iter().map(|(n, p)| (n.to_string(), p)).collect();
     files.extend(published_files());
     let mut diffs = Vec::new();
     for (name, path) in &files {
-        let (py, py_code) = common::lens_cli(&["--json"], path);
-        let (rs, rs_code) = common::knobe_cli(&["--json"], path);
-        let same = py == rs && py_code == rs_code;
-        if pending(name, true) {
-            if same {
-                diffs.push(format!("{name}: pending upstream, yet lens.py agrees; update PENDING_UPSTREAM"));
+        match (cli_difference(name, args, path), pending(name, json)) {
+            (None, true) => {
+                diffs.push(format!("{name}: pending upstream, yet lens.py agrees; update PENDING_UPSTREAM"))
             }
-            continue;
-        }
-        match SPEC_OVER_REFERENCE.iter().find(|c| c.0 == name.as_str()) {
-            Some((_, rule, ..)) if same => diffs.push(format!("{name} ({rule}): lens.py now agrees")),
-            // I-1 changes only conformance. I-4 moves the body, so its whole
-            // result differs; the gate battery pins that result.
-            Some((_, rule, ..)) if *rule == "I-1" && without_conformance(&py) != without_conformance(&rs) => {
-                diffs.push(format!("{name} ({rule}): differs beyond conformance"))
-            }
-            None if !same => diffs.push(format!(
-                "{name}: exit {py_code} vs {rs_code}\n--- lens.py\n{}--- knobe\n{}",
-                String::from_utf8_lossy(&py),
-                String::from_utf8_lossy(&rs)
-            )),
+            (Some(diff), false) => diffs.push(diff),
             _ => {}
         }
     }
@@ -696,31 +655,157 @@ fn full_json_output_is_byte_identical_to_lens_py() {
     assert!(diffs.is_empty(), "{} of {} files differ:\n{}", diffs.len(), files.len(), diffs.join("\n"));
 }
 
+/// The gate fields above are what upstream's harness compares. This goes
+/// further: the complete `knobe verify --json` output (every conformance
+/// issue and the unreadable reason included) and the exit code must be
+/// byte-identical to `lens.py --json`'s, so a change to upstream wording or
+/// check order fails here too.
+#[test]
+fn full_json_output_is_byte_identical_to_lens_py() {
+    assert_cli_output_matches("hostile-json", &["--json"]);
+}
+
 /// The human report (`knobe verify FILE`) and exit code are byte-identical to
-/// `python3 lens.py FILE`'s too, on every published and hostile file except
-/// the spec-over-reference and pending ones, which must differ.
+/// `python3 lens.py FILE`'s too, on every published and hostile file.
 #[test]
 fn human_output_is_byte_identical_to_lens_py() {
-    let mut files: Vec<(String, PathBuf)> =
-        write_hostile_files("hostile-human").into_iter().map(|(n, p)| (n.to_string(), p)).collect();
-    files.extend(published_files());
+    assert_cli_output_matches("hostile-human", &[]);
+}
+
+// ---------------------------------------------------------------------------
+// ERRATA E13, E14, E15: the frontmatter declaration, locating the body, and
+// CRLF marker lines
+// ---------------------------------------------------------------------------
+
+/// `text` with every LF made CRLF.
+fn crlf(bytes: Vec<u8>) -> Vec<u8> {
+    String::from_utf8(bytes).unwrap().replace('\n', "\r\n").into_bytes()
+}
+
+fn with_fm_line(line: &str) -> Vec<u8> {
+    knobe(&format!("---\ntitle: T\n{line}\n---\n"), "", &obj(""))
+}
+
+fn ruling_cases() -> Vec<(&'static str, Vec<u8>)> {
+    let body = "\nHello body.\n\nSecond  \nparagraph.\n";
+    let bh = r#""body_hash":"__B__""#;
+    let with_body = |fm: &str| knobe(fm, body, &obj(bh));
+    let lf = String::from_utf8(with_body(FM)).unwrap();
+    let begin_lf = "\n-----BEGIN KNOBE B64-----\n";
+    let begin_crlf = "\n-----BEGIN KNOBE B64-----\r\n";
+    let quoted_block = "\nQuoted:\n-----BEGIN KNOBE B64-----\r\nAAAA\n-----END KNOBE B64-----\nEnd.\n";
+    vec![
+        // --- E13: which line declares spec_version ---
+        ("e13-key-double-quoted", with_fm_line("\"spec_version\": \"1.0\"")),
+        ("e13-key-single-quoted", with_fm_line("'spec_version': '1.0'")),
+        ("e13-key-quoted-spaced", with_fm_line(" \t\"spec_version\"\t : \t1.0\t ")),
+        ("e13-key-mismatched-quotes", with_fm_line("\"spec_version': 1.0")),
+        ("e13-key-half-quoted", with_fm_line("\"spec_version: 1.0")),
+        ("e13-key-quoted-mismatch", with_fm_line("\"spec_version\": \"2.0\"")),
+        ("e13-nbsp-before-key", with_fm_line("\u{a0}spec_version: 1.0")),
+        ("e13-vt-before-key", with_fm_line("\u{b}spec_version: 1.0")),
+        ("e13-nbsp-before-colon", with_fm_line("spec_version\u{a0}: 1.0")),
+        ("e13-ff-before-colon", with_fm_line("spec_version\u{c}: 1.0")),
+        ("e13-nbsp-around-value", with_fm_line("spec_version:\u{a0}1.0\u{a0}")),
+        ("e13-nbsp-only-value", with_fm_line("spec_version:\u{a0}")),
+        ("e13-tabs-around-value", with_fm_line("spec_version:\t\t1.0\t")),
+        ("e13-value-empty-quotes", with_fm_line("spec_version: \"\"")),
+        ("e13-value-quoted-blanks", with_fm_line("spec_version: ' \t'")),
+        ("e13-value-only-quotes", with_fm_line("spec_version: '\"\"'")),
+        ("e13-value-inner-blanks", with_fm_line("spec_version: \" 1.0 \"")),
+        ("e13-value-comment", with_fm_line("spec_version: 1.0 # note")),
+        ("e13-value-inner-cr", with_fm_line("spec_version: 1.0\r1")),
+        ("e13-blank-then-value", with_fm_line("spec_version:\nspec_version: \"\"\nspec_version: 1.0\nspec_version: 9")),
+        ("e13-blank-then-mismatch", with_fm_line("spec_version:  \n'spec_version': 9\nspec_version: 1.0")),
+        ("e13-value-then-blank", with_fm_line("spec_version: 1.0\nspec_version:")),
+        ("e13-all-blank", with_fm_line("spec_version:\n\"spec_version\": ''\nspec_version: \t")),
+        ("e13-crlf-blank-value", crlf(with_fm_line("spec_version: "))),
+        ("e13-crlf-quoted-key", crlf(with_fm_line("\"spec_version\": \"1.0\""))),
+        ("e13-unclosed-with-value", knobe("---\n\"spec_version\": 1.0\n", "", &obj(""))),
+        // --- E14: locating the body ---
+        ("e14-bom", with_body(&format!("\u{feff}{FM}"))),
+        ("e14-two-boms", with_body(&format!("\u{feff}\u{feff}{FM}"))),
+        ("e14-bom-on-closing-line", with_body("---\nspec_version: 1.0\n\u{feff}---\n")),
+        ("e14-crs-on-opening-line", with_body("---\r\r\r\nspec_version: 1.0\n---\n")),
+        ("e14-crs-on-closing-line", with_body("---\nspec_version: 1.0\n---\r\r\n")),
+        ("e14-bom-and-crs", with_body("\u{feff}---\r\nspec_version: 1.0\r\n---\r\r\n")),
+        ("e14-cr-before-opening", with_body(&format!("\r{FM}"))),
+        ("e14-blank-line-first", with_body(&format!("\n{FM}"))),
+        ("e14-preamble", with_body(&format!("preamble\n{FM}"))),
+        ("e14-preamble-then-three", with_body(&format!("preamble\n{FM}---\n"))),
+        ("e14-space-before-opening", with_body(&format!(" {FM}"))),
+        ("e14-opening-trailing-space", with_body("--- \nspec_version: 1.0\n---\n")),
+        ("e14-opening-only", with_body("---\nspec_version: 1.0\n")),
+        ("e14-dashes-in-value", with_body("---\nspec_version: 1.0\nt: '---'\n---x\n---\n")),
+        ("e14-no-frontmatter", with_body("")),
+        // --- E15: CRLF marker lines ---
+        ("e15-crlf-whole-file", crlf(lf.clone().into_bytes())),
+        ("e15-crlf-whole-file-bom", crlf(format!("\u{feff}{lf}").into_bytes())),
+        ("e15-crlf-no-body-hash", crlf(knobe(FM, "", &obj("")))),
+        ("e15-crlf-two-blocks", crlf(format!("{lf}{}", &lf[lf.find(begin_lf).unwrap()..]).into_bytes())),
+        ("e15-crlf-at-byte-zero", crlf(lf.as_bytes()[lf.find(begin_lf).unwrap() + 1..].to_vec())),
+        ("e15-cr-only", lf.replace('\n', "\r").into_bytes()),
+        ("e15-begin-crlf-only", lf.replace(begin_lf, begin_crlf).into_bytes()),
+        ("e15-begin-double-cr", lf.replace(begin_lf, "\n-----BEGIN KNOBE B64-----\r\r\n").into_bytes()),
+        ("e15-begin-cr-only", lf.replace(begin_lf, "\n-----BEGIN KNOBE B64-----\r").into_bytes()),
+        ("e15-cr-before-begin", lf.replace(begin_lf, "\r-----BEGIN KNOBE B64-----\r\n").into_bytes()),
+        ("e15-end-crlf-only", lf.replace("-----END KNOBE B64-----\n", "-----END KNOBE B64-----\r\n").into_bytes()),
+        (
+            "e15-crlf-file-lf-end-missing",
+            crlf(lf.clone().into_bytes()).strip_suffix(b"-----END KNOBE B64-----\r\n").unwrap().to_vec(),
+        ),
+        ("e15-crlf-block-in-lf-body", knobe(FM, quoted_block, &obj(bh))),
+        (
+            "e15-crlf-block-then-lf-block",
+            format!("{}{}", lf.replace(begin_lf, begin_crlf), &lf[lf.find(begin_lf).unwrap()..]).into_bytes(),
+        ),
+        (
+            "e15-lf-block-then-crlf-block",
+            format!("{lf}{}", lf[lf.find(begin_lf).unwrap()..].replace(begin_lf, begin_crlf)).into_bytes(),
+        ),
+        (
+            "e15-crlf-file-then-lf-begin",
+            [crlf(lf.clone().into_bytes()), b"-----BEGIN KNOBE B64-----\n".to_vec()].concat(),
+        ),
+        (
+            "e15-crlf-file-lf-begin-in-body",
+            crlf(lf.clone().into_bytes())
+                .strip_prefix(b"---\r\n")
+                .map(|rest| [b"---\n-----BEGIN KNOBE B64-----\n".as_slice(), rest].concat())
+                .unwrap(),
+        ),
+    ]
+}
+
+/// The rulings' cases: the gate fields, the complete `--json` output, the
+/// human report and the exit code all match lens.py's. A few must reach the
+/// verdict the ruling names, so the set cannot pass by agreeing on nothing.
+#[test]
+fn ruling_cases_are_byte_identical_to_lens_py() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("rulings");
+    std::fs::create_dir_all(&dir).unwrap();
     let mut diffs = Vec::new();
-    for (name, path) in &files {
-        let (py, py_code) = common::lens_cli(&[], path);
-        let (rs, rs_code) = common::knobe_cli(&[], path);
-        let same = py == rs && py_code == rs_code;
-        let spec = SPEC_OVER_REFERENCE.iter().find(|c| c.0 == name.as_str()).map(|c| c.1);
-        match spec.or_else(|| pending(name, false).then_some("pending upstream")) {
-            Some(why) if same => diffs.push(format!("{name} ({why}): lens.py now agrees")),
-            None if !same => diffs.push(format!(
-                "{name}: exit {py_code} vs {rs_code}\n--- lens.py\n{}--- knobe\n{}",
-                String::from_utf8_lossy(&py),
-                String::from_utf8_lossy(&rs)
-            )),
-            _ => {}
+    let cases = ruling_cases();
+    for (name, bytes) in &cases {
+        let path = dir.join(format!("{name}.knobe.md"));
+        std::fs::write(&path, bytes).unwrap();
+        diffs.extend(cli_difference(name, &["--json"], &path));
+        diffs.extend(cli_difference(name, &[], &path));
+        let want = match *name {
+            "e13-key-double-quoted" | "e13-key-single-quoted" | "e13-blank-then-value" => ("verified", "valid"),
+            "e13-all-blank" | "e13-nbsp-before-key" => ("verified", "invalid"),
+            "e14-bom" | "e14-bom-and-crs" | "e15-crlf-whole-file" | "e15-crlf-block-in-lf-body" => {
+                ("verified", "valid")
+            }
+            "e14-preamble" | "e15-cr-only" => ("unreadable", "invalid"),
+            _ => continue,
+        };
+        let rs = common::rust(&path);
+        if (rs.state.clone(), rs.conformance.clone()) != (Value::Str(want.0.into()), Value::Str(want.1.into())) {
+            diffs.push(format!("{name}: expected {want:?}, got {rs:?}"));
         }
     }
-    assert!(diffs.is_empty(), "{} of {} files differ:\n{}", diffs.len(), files.len(), diffs.join("\n"));
+    assert!(diffs.is_empty(), "{} differences in {} cases:\n{}", diffs.len(), cases.len(), diffs.join("\n"));
 }
 
 /// File names lens.py can hold only as surrogates (bytes that are not UTF-8)

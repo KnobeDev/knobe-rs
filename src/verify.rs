@@ -9,9 +9,7 @@ use std::path::Path;
 use crate::canon::{body_hash, nfc, payload_hash};
 use crate::conformance;
 use crate::json::{self, ParseError, Parsed, Scan, Value, to_pretty};
-use crate::pyfmt::{
-    Undecoded, display_py, is_py_space, py_str, py_strip, repr_py, repr_str, safe_str, truthy, type_name,
-};
+use crate::pyfmt::{Undecoded, display_py, py_str, repr_py, repr_str, safe_str, truthy, type_name};
 use crate::{SUPPORTED_SPEC_VERSIONS, b64};
 
 pub const BEGIN_MARKER: &str = "-----BEGIN KNOBE B64-----";
@@ -220,7 +218,10 @@ fn utf8_error_text(bytes: &[u8], e: &std::str::Utf8Error) -> String {
 }
 
 pub fn verify_str(raw: &str) -> Report {
-    let blocks = find_blocks(raw);
+    // A BEGIN marker line ends in a bare LF; only a file with no such line is
+    // read with CRLF marker lines instead (ERRATA E15).
+    let begin_eol = begin_marker_eol(raw);
+    let blocks = find_blocks(raw, begin_eol);
     let n = blocks.len();
     let Some(last) = blocks.last() else {
         return Report::unreadable("no payload block found".into(), 0, None);
@@ -252,7 +253,7 @@ pub fn verify_str(raw: &str) -> Report {
     // body_hash, or a payload that did not verify (untrusted).
     let mut body_verified = BodyVerified::Omitted;
     if state == State::Verified && payload.contains_key("body_hash") && n == 1 {
-        let Some(matches) = body_matches(raw, &payload) else {
+        let Some(matches) = body_matches(raw, begin_eol, &payload) else {
             let reason = "body_hash present but YAML frontmatter delimiters not found";
             return Report::unreadable(reason.into(), n, Some(payload));
         };
@@ -367,19 +368,31 @@ fn missing_fields(payload: &Value) -> Vec<String> {
     missing
 }
 
+/// The line ending BEGIN marker lines are read with (lens.py
+/// `_begin_marker_eol`, ERRATA E15): a bare LF if any line of the file is the
+/// marker text followed by LF with no CR before it, otherwise CRLF. Lines are
+/// found by LF, so a file that uses CR alone as its line ending has no marker
+/// line in either form.
+fn begin_marker_eol(raw: &str) -> &'static str {
+    let lf_line = format!("{BEGIN_MARKER}\n");
+    if raw.starts_with(&lf_line) || raw.contains(&format!("\n{lf_line}")) { "\n" } else { "\r\n" }
+}
+
 /// Whether the body between the frontmatter and the (single) BEGIN marker
 /// matches `body_hash`. None if no frontmatter delimiters can be found.
-fn body_matches(raw: &str, payload: &Value) -> Option<bool> {
-    let marker = format!("\n{BEGIN_MARKER}\n");
+fn body_matches(raw: &str, begin_eol: &str, payload: &Value) -> Option<bool> {
+    let marker = format!("\n{BEGIN_MARKER}{begin_eol}");
     let pre = raw.rfind(&marker).map_or("", |pos| &raw[..pos]);
     let start = find_body_start(pre)?;
     Some(payload.get("body_hash").and_then(Value::as_str) == Some(body_hash(&pre[start..]).as_str()))
 }
 
 /// All payload blocks, as lens.py's
-/// `re.findall(r'(?:^|\n)-----BEGIN KNOBE B64-----\n(.*?)\n-----END KNOBE B64-----', raw, re.DOTALL)`.
-fn find_blocks(raw: &str) -> Vec<&str> {
-    let begin = format!("{BEGIN_MARKER}\n");
+/// `re.findall(r'(?:^|\n)-----BEGIN KNOBE B64-----' + begin_eol + r'(.*?)\n-----END KNOBE B64-----', raw, re.DOTALL)`.
+/// One forward pass: each search starts where the last one ended, and the
+/// scan stops at the first BEGIN line with no END after it.
+fn find_blocks<'a>(raw: &'a str, begin_eol: &str) -> Vec<&'a str> {
+    let begin = format!("{BEGIN_MARKER}{begin_eol}");
     let begin_after_newline = format!("\n{begin}");
     let end = format!("\n{END_MARKER}");
     let mut out = Vec::new();
@@ -400,9 +413,11 @@ fn find_blocks(raw: &str) -> Vec<&str> {
     out
 }
 
-/// lens.py `parse_frontmatter`: first line exactly '---' (trailing CRs
-/// ignored) and a later line exactly '---'; captures the first
-/// `spec_version:` value seen before the closing line.
+/// lens.py `parse_frontmatter`: first line exactly '---' (one leading BOM
+/// skipped, trailing CRs ignored) and a later line exactly '---'; captures
+/// the frontmatter's declared spec_version (ERRATA E13): the value of the
+/// first line before the closing one that carries the key with a non-empty
+/// value.
 fn parse_frontmatter(raw: &str) -> Frontmatter {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let mut lines = raw.split('\n').map(|l| l.trim_end_matches('\r'));
@@ -421,40 +436,49 @@ fn parse_frontmatter(raw: &str) -> Frontmatter {
     Frontmatter { ok: false, spec, reason: "missing closing '---' frontmatter delimiter" }
 }
 
-/// `re.match(r'\s*spec_version\s*:\s*(.+?)\s*$', line)` then
-/// `.strip().strip('"\'')`, with Python's Unicode `\s`.
+/// Spaces and tabs: the only whitespace ERRATA E13 recognizes in a
+/// `spec_version` line.
+const BLANKS: [char; 2] = [' ', '\t'];
+
+/// The value a frontmatter line declares for spec_version, if any (ERRATA
+/// E13). lens.py matches
+/// `[ \t]*(?:spec_version|"spec_version"|'spec_version')[ \t]*:` at the start
+/// of the line, trims spaces and tabs from the rest, then every quote
+/// character at either end. A value that is then empty, or only spaces and
+/// tabs, is not a declaration.
 fn spec_version_line(line: &str) -> Option<String> {
-    let rest = line.trim_start_matches(is_py_space).strip_prefix("spec_version")?;
-    let rest = rest.trim_start_matches(is_py_space).strip_prefix(':')?;
-    if rest.is_empty() {
-        return None; // `.+?` needs at least one character
-    }
-    // An all-whitespace value still matches (the regex backtracks one
-    // whitespace char into the group), which strips to "".
-    let group = rest.trim_matches(is_py_space);
-    Some(py_strip(group).trim_matches(['"', '\'']).to_string())
+    let rest = line.trim_start_matches(BLANKS);
+    let rest = ["spec_version", "\"spec_version\"", "'spec_version'"].iter().find_map(|key| rest.strip_prefix(key))?;
+    let rest = rest.trim_start_matches(BLANKS).strip_prefix(':')?;
+    let value = rest.trim_matches(BLANKS).trim_matches(['"', '\'']);
+    (!value.trim_matches(BLANKS).is_empty()).then(|| value.to_string())
 }
 
-/// Spec §6: the body is "the text immediately following the second line
-/// containing exactly ---", and a verifier that cannot find two such lines
-/// before the BEGIN marker MUST report unreadable. Lines are counted from the
-/// start of the file; lens.py instead requires the very first line to be one
-/// of them (docs/INTERPRETATIONS.md, I-4). Trailing CRs are line-ending
-/// residue, as in lens.py. A line with a BOM or other prefix does not count.
+/// lens.py `_find_body_start` (ERRATA E14): given the text before the last
+/// BEGIN marker, the offset just after the closing '---' frontmatter line.
+/// The first line must be the opening '---'; one leading U+FEFF is skipped
+/// and trailing CRs on either delimiter line are ignored, the same test
+/// `parse_frontmatter` applies. Line-exact, so a '---' inside a value is not
+/// a delimiter. None if there is no frontmatter.
 fn find_body_start(pre: &str) -> Option<usize> {
-    let mut seen = 0;
-    let mut idx = 0;
+    let off = if pre.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
+    let nl0 = off + pre[off..].find('\n')?;
+    if !is_delimiter_line(&pre[off..nl0]) {
+        return None;
+    }
+    let mut idx = nl0 + 1;
     loop {
         let nl = pre[idx..].find('\n').map(|r| idx + r);
-        let line = &pre[idx..nl.unwrap_or(pre.len())];
-        if line.trim_end_matches('\r') == "---" {
-            seen += 1;
-            if seen == 2 {
-                return Some(nl.map_or(pre.len(), |n| n + 1));
-            }
+        if is_delimiter_line(&pre[idx..nl.unwrap_or(pre.len())]) {
+            return Some(nl.map_or(pre.len(), |n| n + 1));
         }
         idx = nl? + 1;
     }
+}
+
+/// A frontmatter delimiter: exactly '---', trailing CRs ignored.
+fn is_delimiter_line(line: &str) -> bool {
+    line.trim_end_matches('\r') == "---"
 }
 
 /// Keys that collapse to the same key under NFC make canonicalization ambiguous.
@@ -493,9 +517,13 @@ fn nfc_collisions(v: &Value, path: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    fn blocks(s: &str) -> Vec<String> {
+        find_blocks(s, begin_marker_eol(s)).into_iter().map(str::to_string).collect()
+    }
+
     #[test]
     fn find_blocks_matches_python_findall() {
-        let b = |s: &str| find_blocks(s).into_iter().map(str::to_string).collect::<Vec<_>>();
+        let b = blocks;
         assert_eq!(b("-----BEGIN KNOBE B64-----\nAA\n-----END KNOBE B64-----"), vec!["AA"]);
         assert_eq!(b("x-----BEGIN KNOBE B64-----\nAA\n-----END KNOBE B64-----"), Vec::<String>::new());
         assert_eq!(
@@ -509,12 +537,87 @@ mod tests {
     }
 
     #[test]
-    fn spec_version_line_follows_the_python_regex() {
-        assert_eq!(spec_version_line("spec_version: \"1.0\""), Some("1.0".into()));
-        assert_eq!(spec_version_line("  spec_version :'1.0'  "), Some("1.0".into()));
-        assert_eq!(spec_version_line("spec_version:   "), Some(String::new()));
-        assert_eq!(spec_version_line("spec_version:"), None);
-        assert_eq!(spec_version_line("spec_versionx: 1"), None);
+    fn begin_marker_lines_fall_back_to_crlf_only_without_an_lf_form_line() {
+        const B: &str = BEGIN_MARKER;
+        const E: &str = END_MARKER;
+        assert_eq!(begin_marker_eol(&format!("{B}\nAA\n{E}")), "\n");
+        assert_eq!(begin_marker_eol(&format!("x\n{B}\nAA\n{E}")), "\n");
+        assert_eq!(begin_marker_eol(&format!("x\r\n{B}\r\nAA\r\n{E}\r\n")), "\r\n");
+        assert_eq!(begin_marker_eol("no marker"), "\r\n");
+        // A marker that is not a whole line does not make the file LF-form.
+        assert_eq!(begin_marker_eol(&format!("x{B}\n")), "\r\n");
+
+        // CRLF throughout: the block keeps the CR before END, which decoding strips.
+        assert_eq!(blocks(&format!("x\r\n{B}\r\nAA\r\n{E}\r\n")), vec!["AA\r"]);
+        assert_eq!(blocks(&format!("{B}\r\nAA\r\n{E}\r\n")), vec!["AA\r"]);
+        // Two CRs before the LF are neither form.
+        assert_eq!(blocks(&format!("x\n{B}\r\r\nAA\n{E}\n")), Vec::<String>::new());
+        // CR alone as the line ending: no marker line in either form.
+        assert_eq!(blocks(&format!("x\r{B}\rAA\r{E}\r")), Vec::<String>::new());
+        // A CRLF marker line in an otherwise LF file is still found...
+        assert_eq!(blocks(&format!("x\n{B}\r\nAA\n{E}\n")), vec!["AA"]);
+        // ...but next to an LF-form marker line it is ordinary text, in either order.
+        assert_eq!(blocks(&format!("x\n{B}\r\nAA\n{E}\n{B}\nBB\n{E}\n")), vec!["BB"]);
+        assert_eq!(blocks(&format!("x\n{B}\nBB\n{E}\n{B}\r\nAA\n{E}\n")), vec!["BB"]);
+        // An LF-form marker line with no END still selects the LF form.
+        assert_eq!(blocks(&format!("x\r\n{B}\r\nAA\r\n{E}\r\n{B}\n")), Vec::<String>::new());
+    }
+
+    #[test]
+    fn spec_version_line_follows_errata_e13() {
+        let v = |line: &str| spec_version_line(line);
+        let one = Some("1.0".to_string());
+        assert_eq!(v("spec_version: \"1.0\""), one);
+        assert_eq!(v("  spec_version :'1.0'  "), one);
+        assert_eq!(v("\tspec_version\t:\t1.0\t"), one);
+        // The key may be quoted, in matching quotes only.
+        assert_eq!(v("\"spec_version\": \"1.0\""), one);
+        assert_eq!(v("'spec_version': '1.0'"), one);
+        assert_eq!(v(" \"spec_version\" : 1.0"), one);
+        assert_eq!(v("\"spec_version': 1.0"), None);
+        assert_eq!(v("\"spec_version: 1.0"), None);
+        assert_eq!(v("spec_versionx: 1"), None);
+        assert_eq!(v("x spec_version: 1"), None);
+        // Only spaces and tabs are whitespace: before the key, before the
+        // colon, and around the value.
+        assert_eq!(v("\u{a0}spec_version: 1.0"), None);
+        assert_eq!(v("\u{b}spec_version: 1.0"), None);
+        assert_eq!(v("spec_version\u{a0}: 1.0"), None);
+        assert_eq!(v("spec_version\u{c}: 1.0"), None);
+        assert_eq!(v("spec_version: \u{a0}1.0\u{2003}"), Some("\u{a0}1.0\u{2003}".into()));
+        assert_eq!(v("spec_version:\u{a0}"), Some("\u{a0}".into()));
+        assert_eq!(v("spec_version: 1.0\r x"), Some("1.0\r x".into()));
+        // A blank value is not a declaration.
+        assert_eq!(v("spec_version:"), None);
+        assert_eq!(v("spec_version:   "), None);
+        assert_eq!(v("spec_version: \t"), None);
+        assert_eq!(v("spec_version: \"\""), None);
+        assert_eq!(v("spec_version: ''"), None);
+        assert_eq!(v("spec_version: \" \t\""), None);
+        assert_eq!(v("spec_version: '\"'\""), None);
+        // Quotes are stripped once, after the outer blanks; inner blanks stay.
+        assert_eq!(v("spec_version: \" 1.0 \""), Some(" 1.0 ".into()));
+        assert_eq!(v("spec_version: \"'1.0\"'"), one);
+        assert_eq!(v("spec_version: 1.0 # note"), Some("1.0 # note".into()));
+    }
+
+    #[test]
+    fn the_first_spec_version_line_with_a_value_is_the_declaration() {
+        let spec = |fm: &str| parse_frontmatter(fm).spec;
+        let one = Some("1.0".to_string());
+        assert_eq!(spec("---\nspec_version: 1.0\nspec_version: 2.0\n---\n"), one);
+        assert_eq!(
+            spec("---\nspec_version:\nspec_version: \"\"\n\"spec_version\": 1.0\nspec_version: 2.0\n---\n"),
+            one
+        );
+        assert_eq!(spec("---\nspec_version: \n---\n"), None);
+        assert_eq!(spec("---\ntitle: x\n---\nspec_version: 1.0\n"), None);
+        // CRLF and a leading BOM are tolerated; trailing CRs are not part of the value.
+        assert_eq!(spec("\u{feff}---\r\nspec_version: 1.0\r\r\n---\r\n"), one);
+        assert_eq!(spec("---\r\nspec_version: \r\n---\r\n"), None);
+        // An unclosed block still reports what it saw.
+        let fm = parse_frontmatter("---\nspec_version: 1.0\n");
+        assert_eq!((fm.ok, fm.spec), (false, one));
     }
 
     /// A payload whose only defect is `payload_hash` set to `ph` (a JSON lexeme).
@@ -645,10 +748,97 @@ mod tests {
     #[test]
     fn find_body_start_is_line_exact() {
         assert_eq!(find_body_start("---\na: '---x'\n---\nbody"), Some(18));
-        assert_eq!(find_body_start("\u{feff}---\n---\n"), None);
         assert_eq!(find_body_start("---\nno close"), None);
-        // §6 counts '---' lines from the start; the first need not be line 1.
-        assert_eq!(find_body_start("\n---\nt: x\n---\nbody"), Some(14));
+        assert_eq!(find_body_start("---"), None);
+        assert_eq!(find_body_start(""), None);
+        assert_eq!(find_body_start("---\nt: x\n---"), Some(12));
+        // The first line must be the opening delimiter (ERRATA E14).
+        assert_eq!(find_body_start("\n---\nt: x\n---\nbody"), None);
+        assert_eq!(find_body_start("preamble\n---\nt: x\n---\nbody"), None);
+        assert_eq!(find_body_start(" ---\n---\nbody"), None);
+    }
+
+    #[test]
+    fn find_body_start_tolerates_a_bom_and_trailing_crs() {
+        // One leading U+FEFF (three bytes) is skipped; a second is not.
+        assert_eq!(find_body_start("\u{feff}---\nt: x\n---\nbody"), Some(16));
+        assert_eq!(find_body_start("\u{feff}\u{feff}---\n---\nbody"), None);
+        // A BOM anywhere else is part of its line.
+        assert_eq!(find_body_start("---\n\u{feff}---\nbody"), None);
+        // Trailing CRs on either delimiter line are line-ending residue.
         assert_eq!(find_body_start("---\r\nt: x\r\n---\r\nbody"), Some(16));
+        assert_eq!(find_body_start("---\r\r\n---\r\r\r\nbody"), Some(13));
+        assert_eq!(find_body_start("\u{feff}---\r\n---\r"), Some(12));
+        // A CR before the dashes, or CR alone as the line ending, is not.
+        assert_eq!(find_body_start("\r---\n---\nbody"), None);
+        assert_eq!(find_body_start("---\r---\rbody"), None);
+    }
+
+    /// A sealed file with a body and its body_hash, LF line endings.
+    fn sealed_with_body(body: &str) -> String {
+        let fields = format!(
+            r#""spec_version":"1.0","title":"T","summary":"S","content_type":"original","created_date":"2026-01-02","license":"CC0-1.0","privacy_level":"public","quarantine_status":"quarantine","attribution":{{"sources":[{{"author":"A"}}]}},"body_hash":"{}""#,
+            body_hash(body)
+        );
+        let unsealed = json::parse(&format!("{{{fields}}}")).unwrap();
+        let payload = format!(r#"{{{fields},"payload_hash":"{}"}}"#, payload_hash(&unsealed).unwrap());
+        format!(
+            "---\nspec_version: \"1.0\"\n---\n{body}\n{BEGIN_MARKER}\n{}\n{END_MARKER}\n",
+            b64::encode(payload.as_bytes())
+        )
+    }
+
+    fn verdict(file: &str) -> (State, Option<BodyVerified>, Conformance) {
+        let r = verify_str(file);
+        (r.state, r.body_verified, r.conformance)
+    }
+
+    const ALL_GOOD: (State, Option<BodyVerified>, Conformance) =
+        (State::Verified, Some(BodyVerified::Yes), Conformance::Valid);
+    const UNREADABLE: (State, Option<BodyVerified>, Conformance) = (State::Unreadable, None, Conformance::Invalid);
+
+    #[test]
+    fn line_ending_and_bom_variants_of_a_sealed_file() {
+        let lf = sealed_with_body("\nHello.\n\nSecond paragraph.\n");
+        assert_eq!(verdict(&lf), ALL_GOOD);
+        // Saved with CRLF throughout (ERRATA E15), with or without a BOM (E14).
+        let crlf = lf.replace('\n', "\r\n");
+        assert_eq!(verdict(&crlf), ALL_GOOD);
+        assert_eq!(verdict(&format!("\u{feff}{lf}")), ALL_GOOD);
+        assert_eq!(verdict(&format!("\u{feff}{crlf}")), ALL_GOOD);
+        // CR alone is not a line ending the format reads.
+        let cr = verify_str(&lf.replace('\n', "\r"));
+        assert_eq!((cr.state, cr.reason.as_deref()), (State::Unreadable, Some("no payload block found")));
+        // Text before the opening delimiter: no body can be located.
+        let r = verify_str(&format!("preamble\n{lf}"));
+        assert_eq!((r.state, r.body_verified, r.conformance), UNREADABLE);
+        assert_eq!(r.reason.as_deref(), Some("body_hash present but YAML frontmatter delimiters not found"));
+    }
+
+    #[test]
+    fn a_crlf_marker_line_inside_an_lf_file() {
+        let lf = sealed_with_body("\nHello.\n");
+        let begin_lf = format!("{BEGIN_MARKER}\n");
+        let begin_crlf = format!("{BEGIN_MARKER}\r\n");
+        // The only marker line ends in CRLF: it is read in the CRLF form.
+        assert_eq!(verdict(&lf.replace(&begin_lf, &begin_crlf)), ALL_GOOD);
+        // A CRLF-form marker line in the body of an LF-form file is body
+        // text: one block, and the body (hashed with it) still matches.
+        let body = format!("\nQuoted:\n\n{begin_crlf}AAAA\n{END_MARKER}\n\nEnd.\n");
+        let r = verify_str(&sealed_with_body(&body));
+        assert_eq!((r.block_count, r.state, r.body_verified), (1, State::Verified, Some(BodyVerified::Yes)));
+    }
+
+    #[test]
+    fn a_quoted_frontmatter_key_declares_spec_version() {
+        let lf = sealed_with_body("\nHello.\n");
+        let quoted = lf.replace("spec_version: \"1.0\"", "\"spec_version\": \"1.0\"");
+        assert_ne!(quoted, lf);
+        assert_eq!(verdict(&quoted), ALL_GOOD);
+        let blank = verify_str(&lf.replace("spec_version: \"1.0\"", "spec_version: \"\""));
+        assert_eq!(blank.conformance, Conformance::Invalid);
+        assert_eq!(blank.conformance_issues, vec!["YAML frontmatter does not declare spec_version (spec §3.1)"]);
+        let nbsp = verify_str(&lf.replace("spec_version: \"1.0\"", "spec_version:\u{a0}\"1.0\""));
+        assert_eq!(nbsp.conformance, Conformance::Warnings);
     }
 }

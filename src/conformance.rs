@@ -116,16 +116,17 @@ pub fn check(payload: &Value, missing: &[String], fm: &Frontmatter, block_count:
 }
 
 /// Frontmatter must exist and declare spec_version (§3.1 "At minimum,
-/// spec_version MUST appear in the frontmatter"; §10). lens.py checks only
-/// that it exists (docs/INTERPRETATIONS.md, I-1). A declared value that
-/// disagrees with the payload is a warning (ERRATA E5).
+/// spec_version MUST appear in the frontmatter"; §10; ERRATA E13), as in
+/// lens.py. `fm.spec` is never blank (see `verify::parse_frontmatter`), so
+/// None is the only undeclared form. A declared value that disagrees with the
+/// payload is a warning (ERRATA E5), and is not added to an undeclared one.
 fn check_frontmatter(payload: &Value, fm: &Frontmatter, errors: &mut Vec<String>, warnings: &mut Vec<String>) {
     if !fm.ok {
         errors.push(format!("YAML frontmatter missing or malformed: {}", fm.reason));
         return;
     }
     match (fm.spec.as_deref(), payload.get("spec_version")) {
-        (None | Some(""), _) => errors.push("YAML frontmatter does not declare spec_version (spec §3.1)".into()),
+        (None, _) => errors.push("YAML frontmatter does not declare spec_version (spec §3.1)".into()),
         (Some(fs), Some(Value::Str(ps))) if fs != ps => {
             warnings.push(format!(
                 "frontmatter spec_version {} does not match sealed payload spec_version {}",
